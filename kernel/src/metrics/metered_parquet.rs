@@ -1,12 +1,13 @@
 //! [`MeteredParquetHandler`] wraps any [`ParquetHandler`] so its `read_parquet_files`
 //! emits the kernel's standard `ParquetReadCompleted` span, carrying
 //! `(num_files, bytes_read)` exactly once when the returned iterator is exhausted or
-//! dropped. `read_parquet_footer` and `write_parquet_file` pass through.
+//! dropped. Writes report on return.
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::metrics::events::emit_parquet_read_completed;
-use crate::metrics::{MetricId, PrecountedMetricsIterator};
+use crate::metrics::events::emit_parquet_read;
+use crate::metrics::{FileWriteCompleted, MetricContext, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult,
@@ -15,9 +16,10 @@ use crate::{
 
 /// Decorator over an engine-provided `Arc<dyn ParquetHandler>` that emits a
 /// `ParquetReadCompleted` span on every `read_parquet_files` call.
-/// `read_parquet_footer` and `write_parquet_file` are pass-through and emit nothing.
+/// Each `write_parquet_file` emits a `ParquetWriteCompleted` metric on success or error.
 pub struct MeteredParquetHandler {
     inner: Arc<dyn ParquetHandler>,
+    correlation_id: Option<Arc<str>>,
 }
 
 impl MeteredParquetHandler {
@@ -29,7 +31,17 @@ impl MeteredParquetHandler {
             "MeteredParquetHandler wraps another MeteredParquetHandler; \
              remove the outer wrap to avoid double-counting metrics",
         );
-        Self { inner }
+        Self {
+            inner,
+            correlation_id: None,
+        }
+    }
+
+    /// Associate this handler's events with a caller-supplied identifier.
+    /// Use a separate handler per request when the identifier denotes a request.
+    pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.correlation_id = Some(id.into());
+        self
     }
 }
 
@@ -44,18 +56,18 @@ impl MeteredParquetHandler {
     /// Wraps `inner` so it emits a `ParquetReadCompleted` span carrying `num_files` and the summed
     /// `bytes_read` of `files` when the iterator is exhausted or dropped.
     fn meter(
-        operation_id: MetricId,
+        ctx: MetricContext,
         files: &[FileMeta],
         inner: FileDataReadResultIterator,
     ) -> FileDataReadResultIterator {
         let num_files = files.len() as u64;
         let bytes_read = files.iter().map(|f| f.size).sum();
         Box::new(PrecountedMetricsIterator::new(
-            operation_id,
+            ctx,
             inner,
             num_files,
             bytes_read,
-            emit_parquet_read_completed,
+            emit_parquet_read,
         ))
     }
 }
@@ -67,11 +79,11 @@ impl ParquetHandler for MeteredParquetHandler {
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let inner = self
             .inner
             .read_parquet_files(files, physical_schema, predicate)?;
-        Ok(Self::meter(operation_id, files, inner))
+        Ok(Self::meter(ctx, files, inner))
     }
 
     fn read_parquet_files_with_cancellation(
@@ -81,14 +93,14 @@ impl ParquetHandler for MeteredParquetHandler {
         predicate: Option<PredicateRef>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let inner = self.inner.read_parquet_files_with_cancellation(
             files,
             physical_schema,
             predicate,
             cancellation_token,
         )?;
-        Ok(Self::meter(operation_id, files, inner))
+        Ok(Self::meter(ctx, files, inner))
     }
 
     fn write_parquet_file(
@@ -96,7 +108,20 @@ impl ParquetHandler for MeteredParquetHandler {
         location: url::Url,
         data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize> {
-        self.inner.write_parquet_file(location, data)
+        let ctx = MetricContext::for_io(&self.correlation_id);
+        let start = Instant::now();
+        let result = self.inner.write_parquet_file(location, data);
+        let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let _span = tracing::span!(
+            tracing::Level::INFO,
+            FileWriteCompleted::PARQUET_SPAN,
+            report = tracing::field::Empty,
+            operation_id = %ctx.operation_id,
+            correlation_id = ctx.correlation_id.as_deref(),
+            duration_ns,
+            bytes_written = result.as_ref().ok().copied(),
+        );
+        result
     }
 
     fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter> {
@@ -182,6 +207,24 @@ mod tests {
 
     fn delta_schema() -> SchemaRef {
         schema_ref! { nullable "x": INTEGER }
+    }
+
+    #[test]
+    fn zero_byte_parquet_write_reports_success() {
+        let (reporter, _guard) = install_capture();
+        let handler = MeteredParquetHandler::new(Arc::new(StubParquetHandler::default()))
+            .with_correlation_id("request");
+        let path = fake_file("out.parquet", 0).location;
+        let size = handler
+            .write_parquet_file(path, Box::new(std::iter::empty()))
+            .unwrap();
+        assert_eq!(size, 0);
+        let events = reporter.events();
+        let [MetricEvent::ParquetWriteCompleted(write)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(write.bytes_written, Some(0));
+        assert_eq!(write.ctx.correlation_id.as_deref(), Some("request"));
     }
 
     #[test]

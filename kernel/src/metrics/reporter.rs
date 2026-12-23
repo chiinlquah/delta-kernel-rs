@@ -11,8 +11,8 @@ use tracing_subscriber::layer::Context;
 
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
-    JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
-    ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
+    FileWriteCompleted, JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess,
+    MetricEvent, ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
     ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
     TransactionCommitSuccess, storage_metric_from_attrs,
 };
@@ -166,6 +166,12 @@ where
             )),
             ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
                 ChecksumWriteSuccess::from_attrs(attrs),
+            )),
+            FileWriteCompleted::JSON_SPAN => Some(MetricEvent::JsonWriteCompleted(
+                FileWriteCompleted::from_attrs(attrs),
+            )),
+            FileWriteCompleted::PARQUET_SPAN => Some(MetricEvent::ParquetWriteCompleted(
+                FileWriteCompleted::from_attrs(attrs),
             )),
             JsonReadCompleted::SPAN_NAME => Some(MetricEvent::JsonReadCompleted(
                 JsonReadCompleted::from_attrs(attrs),
@@ -838,12 +844,16 @@ mod tests {
     }
 
     fn emit_list(id: MetricId, num_files: u64, _: u64) {
-        emit_storage_span(id, Duration::ZERO, StorageOp::List { num_files });
+        emit_storage_span(
+            &crate::metrics::MetricContext::new(id),
+            Duration::ZERO,
+            StorageOp::List { num_files },
+        );
     }
 
     fn emit_read(id: MetricId, num_files: u64, bytes_read: u64) {
         emit_storage_span(
-            id,
+            &crate::metrics::MetricContext::new(id),
             Duration::ZERO,
             StorageOp::Read {
                 num_files,
@@ -853,7 +863,11 @@ mod tests {
     }
 
     fn emit_copy(id: MetricId, _: u64, _: u64) {
-        emit_storage_span(id, Duration::ZERO, StorageOp::Copy);
+        emit_storage_span(
+            &crate::metrics::MetricContext::new(id),
+            Duration::ZERO,
+            StorageOp::Copy,
+        );
     }
 
     #[rstest::rstest]

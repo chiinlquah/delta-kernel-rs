@@ -61,20 +61,23 @@
 //!
 //! # Handler Metrics
 //!
-//! Metered handlers report storage operations and JSON and Parquet reads.
+//! Metered handlers report storage operations and JSON and Parquet reads and writes.
 //! Storage iterators report on drop. JSON and Parquet iterators report on exhaustion or drop.
 //! Calls that fail to create an iterator emit no handler event. Other storage calls report
 //! when they return. The events are
 //! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` /
 //! `StorageHeadCompleted` / `StoragePutCompleted` / `StorageDeleteCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
-//! for `ParquetHandler::read_parquet_files`. `DefaultEngine` wraps its three handlers
+//! for `ParquetHandler::read_parquet_files`. `JsonWriteCompleted` and `ParquetWriteCompleted`
+//! report file sizes on success and elapsed time on every return.
+//! `DefaultEngine` wraps its three handlers
 //! in [`MeteredStorageHandler`], [`MeteredJsonHandler`], and [`MeteredParquetHandler`]
 //! at construction; any other engine gets the same coverage by wrapping its [`Engine`]
 //! in [`MeteredDeltaEngine`].
 //!
-//! These metrics are standalone and track aggregate handler performance without
-//! correlating to specific Snapshot/Transaction operations.
+//! Set a correlation ID on a request-scoped engine or metered handler to group I/O events.
+//! Each handler call retains its own operation ID. Snapshot and transaction builder IDs
+//! do not propagate to shared handlers.
 //!
 //! [`Engine`]: crate::Engine
 
@@ -110,10 +113,10 @@ pub use events::{
     CheckpointWriteFailure, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
     CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
     ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason, CrcReadFailure,
-    CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
-    LastCheckpointReadCompleted, LastCheckpointReadOutcome, LogSegmentLoadFailure,
-    LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
-    ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
+    CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, FileWriteCompleted,
+    JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
+    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
+    MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
     PublishPhaseOutcome, ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildFailure,
     SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted,

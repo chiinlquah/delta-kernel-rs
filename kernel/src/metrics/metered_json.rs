@@ -1,7 +1,6 @@
 //! [`MeteredJsonHandler`] wraps any [`JsonHandler`] so its `read_json_files` emits the
 //! kernel's standard `JsonReadCompleted` span, carrying `(num_files, bytes_read)` exactly
-//! once when the returned iterator is exhausted or dropped. `parse_json` and
-//! `write_json_file` pass through.
+//! once when the returned iterator is exhausted or dropped. Writes report on return.
 //!
 //! DEBUG events named `json_read_finished` identify each requested path and distinguish successful
 //! exhaustion (`success`), read errors (`failure`), and early iterator drops (`dropped`).
@@ -9,12 +8,13 @@
 //! it does not identify which file failed or how far reading progressed.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use tracing::{Dispatch, Level};
 use url::Url;
 
-use crate::metrics::events::emit_json_read_completed;
-use crate::metrics::{MetricId, PrecountedMetricsIterator};
+use crate::metrics::events::emit_json_read;
+use crate::metrics::{FileWriteCompleted, MetricContext, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
@@ -22,10 +22,11 @@ use crate::{
 };
 
 /// Decorator over an engine-provided `Arc<dyn JsonHandler>` that emits a
-/// `JsonReadCompleted` span on every `read_json_files` call. `parse_json` and
-/// `write_json_file` are pass-through and emit nothing.
+/// `JsonReadCompleted` span on every `read_json_files` call.
+/// Each `write_json_file` emits a `JsonWriteCompleted` metric on success or error.
 pub struct MeteredJsonHandler {
     inner: Arc<dyn JsonHandler>,
+    correlation_id: Option<Arc<str>>,
 }
 
 impl MeteredJsonHandler {
@@ -37,7 +38,17 @@ impl MeteredJsonHandler {
             "MeteredJsonHandler wraps another MeteredJsonHandler; \
              remove the outer wrap to avoid double-counting metrics",
         );
-        Self { inner }
+        Self {
+            inner,
+            correlation_id: None,
+        }
+    }
+
+    /// Associate this handler's events with a caller-supplied identifier.
+    /// Use a separate handler per request when the identifier denotes a request.
+    pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.correlation_id = Some(id.into());
+        self
     }
 }
 
@@ -51,7 +62,7 @@ impl MeteredJsonHandler {
     /// Wraps `inner` so it emits a `JsonReadCompleted` span carrying `num_files` and the summed
     /// `bytes_read` of `files` when the iterator is exhausted or dropped.
     fn meter(
-        operation_id: MetricId,
+        ctx: MetricContext,
         files: &[FileMeta],
         result: KernelResult<FileDataReadResultIterator>,
     ) -> KernelResult<FileDataReadResultIterator> {
@@ -63,13 +74,8 @@ impl MeteredJsonHandler {
         })?;
         let num_files = files.len() as u64;
         let bytes_read = files.iter().map(|f| f.size).sum();
-        let inner = PrecountedMetricsIterator::new(
-            operation_id,
-            inner,
-            num_files,
-            bytes_read,
-            emit_json_read_completed,
-        );
+        let inner =
+            PrecountedMetricsIterator::new(ctx, inner, num_files, bytes_read, emit_json_read);
         if let Some(trace) = trace {
             Ok(Box::new(TracedJsonRead { inner, trace }))
         } else {
@@ -93,11 +99,11 @@ impl JsonHandler for MeteredJsonHandler {
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let result = self
             .inner
             .read_json_files(files, physical_schema, predicate);
-        Self::meter(operation_id, files, result)
+        Self::meter(ctx, files, result)
     }
 
     fn read_json_files_with_cancellation(
@@ -107,14 +113,14 @@ impl JsonHandler for MeteredJsonHandler {
         predicate: Option<PredicateRef>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let result = self.inner.read_json_files_with_cancellation(
             files,
             physical_schema,
             predicate,
             cancellation_token,
         );
-        Self::meter(operation_id, files, result)
+        Self::meter(ctx, files, result)
     }
 
     fn write_json_file(
@@ -123,7 +129,20 @@ impl JsonHandler for MeteredJsonHandler {
         data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         overwrite: bool,
     ) -> KernelResult<FileSize> {
-        self.inner.write_json_file(path, data, overwrite)
+        let ctx = MetricContext::for_io(&self.correlation_id);
+        let start = Instant::now();
+        let result = self.inner.write_json_file(path, data, overwrite);
+        let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let _span = tracing::span!(
+            tracing::Level::INFO,
+            FileWriteCompleted::JSON_SPAN,
+            report = tracing::field::Empty,
+            operation_id = %ctx.operation_id,
+            correlation_id = ctx.correlation_id.as_deref(),
+            duration_ns,
+            bytes_written = result.as_ref().ok().copied(),
+        );
+        result
     }
 }
 
@@ -444,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn write_json_file_forwards_size_without_emitting_metrics() {
+    fn write_json_file_reports_returned_size() {
         let (reporter, _guard) = install_capture();
         let inner: Arc<dyn JsonHandler> = Arc::new(StubJsonHandler {
             write_size: Some(42),
@@ -458,11 +477,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(written_size, 42);
-        assert!(reporter.events().is_empty());
+        let events = reporter.events();
+        let [MetricEvent::JsonWriteCompleted(write)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(write.bytes_written, Some(42));
+        assert_eq!(write.ctx.correlation_id, None);
     }
 
     #[test]
     fn write_json_file_forwards_errors() {
+        let (reporter, _guard) = install_capture();
         let inner: Arc<dyn JsonHandler> = Arc::new(StubJsonHandler::default());
         let handler = MeteredJsonHandler::new(inner);
         let path = Url::parse("memory:///_delta_log/0.json").unwrap();
@@ -472,6 +497,11 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("does not support writes"));
+        let events = reporter.events();
+        let [MetricEvent::JsonWriteCompleted(write)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(write.bytes_written, None);
     }
 
     #[test]

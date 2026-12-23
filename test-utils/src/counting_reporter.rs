@@ -163,6 +163,8 @@ pub struct CountingReporter {
     // JSON handler IO counters (DefaultJsonHandler::read_json_files)
     /// Number of `read_json_files` calls (one per [`MetricEvent::JsonReadCompleted`]).
     pub json_read_calls: RelaxedCounter,
+    /// Number of `write_json_file` calls, including failures.
+    pub json_write_calls: RelaxedCounter,
     /// Total JSON files requested across all `read_json_files` calls.
     pub json_files_read: RelaxedCounter,
     /// Total on-disk bytes of JSON files requested.
@@ -171,6 +173,8 @@ pub struct CountingReporter {
     // Parquet handler IO counters (DefaultParquetHandler::read_parquet_files)
     /// Number of `read_parquet_files` calls (one per [`MetricEvent::ParquetReadCompleted`]).
     pub parquet_read_calls: RelaxedCounter,
+    /// Number of `write_parquet_file` calls, including failures.
+    pub parquet_write_calls: RelaxedCounter,
     /// Total Parquet files requested across all `read_parquet_files` calls.
     pub parquet_files_read: RelaxedCounter,
     /// Total on-disk bytes of Parquet files requested.
@@ -373,11 +377,13 @@ impl MetricsReporter for CountingReporter {
             MetricEvent::StorageCopyCompleted(_) => {
                 self.copy_calls.inc();
             }
+            MetricEvent::JsonWriteCompleted(_) => self.json_write_calls.inc(),
             MetricEvent::JsonReadCompleted(e) => {
                 self.json_read_calls.inc();
                 self.json_files_read.add(e.num_files);
                 self.json_bytes_read.add(e.bytes_read);
             }
+            MetricEvent::ParquetWriteCompleted(_) => self.parquet_write_calls.inc(),
             MetricEvent::ParquetReadCompleted(e) => {
                 self.parquet_read_calls.inc();
                 self.parquet_files_read.add(e.num_files);
